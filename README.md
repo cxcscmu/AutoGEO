@@ -207,3 +207,8 @@ If you find AutoGEO useful, please cite:
   url={https://openreview.net/forum?id=K8EinVWtUB}
 }
 ```
+
+## License
+
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+Bundled [LLaMA-Factory](LLaMA-Factory/LICENSE) and [open-r1](open-r1/LICENSE) retain their own licenses.

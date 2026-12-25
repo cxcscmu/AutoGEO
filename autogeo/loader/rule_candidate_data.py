@@ -43,13 +43,15 @@ def rule_candidate_data(
                 auto_rule_dict[question_id]['query'] = data[question_id]["query"]
                 original_response = data[question_id][engine_llm + "_response"]  
                 score_list = []
-                for idx in range(len(text_list)):
-                    citations = extract_citations_new(original_response)
-                    if citations and idx < len(citations):
+                citations = extract_citations_new(original_response)
+                n_docs = len(text_list)
+                for idx in range(n_docs):
+                    # Index by document, not by answer paragraph.
+                    if citations:
                         score_list.append(
-                            impression_wordpos_count_simple(citations)[idx] +
-                            impression_word_count_simple(citations)[idx] +
-                            impression_pos_count_simple(citations)[idx]
+                            impression_wordpos_count_simple(citations, n=n_docs)[idx] +
+                            impression_word_count_simple(citations, n=n_docs)[idx] +
+                            impression_pos_count_simple(citations, n=n_docs)[idx]
                         )
                     else:
                         score_list.append(0)

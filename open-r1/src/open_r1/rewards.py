@@ -223,11 +223,28 @@ Text Document:
 """
 
 
-def calculate_rule_following_score(text: str, client: OpenAI) -> float:
+def load_dataset_rules(eval_data_path: str, engine_name: str) -> list[str]:
+    """Rule set extracted for this dataset/engine: data/<dataset>/rule_sets/<engine>*/merged_rules.json."""
+    import glob
+    dataset_dir = os.path.dirname(os.path.dirname(eval_data_path))
+    matches = glob.glob(os.path.join(dataset_dir, "rule_sets", f"{engine_name}*", "merged_rules.json"))
+    if matches:
+        rule_file = max(matches, key=os.path.getmtime)
+        with open(rule_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        rules = data.get("filtered_rules") if isinstance(data, dict) else data
+        if rules:
+            return list(rules)
+    print(f"[REWARD_DEBUG] No rule set found under {dataset_dir}/rule_sets for {engine_name}; falling back to QUALITY_RULES.", flush=True)
+    return QUALITY_RULES
+
+
+def calculate_rule_following_score(text: str, client: OpenAI, rules: Optional[list[str]] = None) -> float:
     if not text or not text.strip():
         return 0.0
 
-    simplified_rules = [{"rule_number": i + 1, "rule_content": rule} for i, rule in enumerate(QUALITY_RULES)]
+    rules = rules or QUALITY_RULES
+    simplified_rules = [{"rule_number": i + 1, "rule_content": rule} for i, rule in enumerate(rules)]
     batch_prompt = create_batch_prompt_for_rules(simplified_rules, text)
     chat_pattern = [
         {"role": "system", "content": "You are a helpful assistant that responds strictly in the requested JSON object format."},
@@ -260,8 +277,10 @@ def calculate_rule_following_score(text: str, client: OpenAI) -> float:
     if not isinstance(judgments_dict, dict):
         print(f"Could not get rule judgments after {max_retries} attempts. Assigning score 0.0.")
         return 0.0 
-    followed_count = sum(1 for j in judgments_dict.values() if isinstance(j, dict) and j.get('label') == "Followed")
-    return followed_count / len(QUALITY_RULES) if QUALITY_RULES else 0.0
+    followed_count = sum(1 for k, j in judgments_dict.items()
+                         if str(k).isdigit() and 1 <= int(k) <= len(rules)
+                         and isinstance(j, dict) and j.get('label') == "Followed")
+    return followed_count / len(rules)
 
 
 def _normalize_scores(scores: list[float]) -> list[float]:
@@ -301,6 +320,8 @@ def wordcountpos_reward(
         print(f"[REWARD_DEBUG] Eval data file not found: {eval_data_path}", flush=True)
         return [0.0] * len(completions)
 
+    rules = load_dataset_rules(eval_data_path, model_name) if 'rule' in use_scores else None
+
     contents = [extract_formal_text(c[0]["content"]) for c in completions]
     ref_ids = [str(s) for s in solution] # Ensure all solution IDs are strings
     ref_items = [refdata.get(i) for i in ref_ids]
@@ -320,7 +341,7 @@ def wordcountpos_reward(
         raw_scores = {}
  
         if 'rule' in use_scores:
-            raw_scores['rule'] = calculate_rule_following_score(content, client)
+            raw_scores['rule'] = calculate_rule_following_score(content, client, rules)
 
         if 'keypoint' in use_scores:
             keypoint_score = 0.0
@@ -343,13 +364,18 @@ def wordcountpos_reward(
                         except Exception: break
                     
                     if judgments_dict:
-                        supported_count = sum(1 for p in original_points if judgments_dict.get(str(p['point_number']), {}).get('label') == "Supported")
-                        support_ratio = supported_count / len(original_points) if original_points else 0
-                        if support_ratio >= keypoint_support_threshold: keypoint_score = 1.0
+                        # Semantic reward: key point recall minus key point contradiction.
+                        labels = [judgments_dict.get(str(p['point_number']), {}).get('label') for p in original_points]
+                        kpr = labels.count("Supported") / len(original_points)
+                        kpc = labels.count("Contradicted") / len(original_points)
+                        keypoint_score = kpr - kpc
             raw_scores['keypoint'] = keypoint_score
 
         if 'geo' in use_scores:
-            new_resp = generate_answer(model, ref_entry["query"], ref_entry["text_list"])
+            # Outcome reward: put the rewritten document in place of the target before querying the engine.
+            docs = list(ref_entry["text_list"])
+            docs[ref_entry["target_id"]] = content
+            new_resp = generate_answer(model, ref_entry["query"], docs)
             geo_score_component = 0.0
             if new_resp.strip():
                 cites = extract_citations_new(new_resp)
@@ -380,17 +406,24 @@ def wordcountpos_reward(
     combined_scores = np.zeros(num_valid_completions, dtype=np.float32)
     stats_for_logging = {}
 
+    # Z-score each component within its group (candidates for the same target), then sum.
+    groups: Dict[str, list[int]] = {}
+    for idx, (_, _, rid) in enumerate(valid_tasks):
+        groups.setdefault(rid, []).append(idx)
+
     for score_name in use_scores:
         raw_score_list = [res.get(score_name, 0.0) for res in results_in_order]
         if raw_score_list:
             stats_for_logging[f"rewards/raw_{score_name}/mean"] = statistics.mean(raw_score_list)
             stats_for_logging[f"rewards/raw_{score_name}/std"] = statistics.stdev(raw_score_list) if len(raw_score_list) > 1 else 0.0
-        
-        normalized_list = _normalize_scores(raw_score_list)
-        weight = score_weights.get(score_name, 1.0)
-        combined_scores += np.array(normalized_list) * weight
 
-    final_rewards_for_valid_tasks = _normalize_scores(combined_scores.tolist())
+        normalized_list = np.zeros(num_valid_completions, dtype=np.float32)
+        for members in groups.values():
+            normalized_list[members] = _normalize_scores([raw_score_list[i] for i in members])
+        weight = score_weights.get(score_name, 1.0)
+        combined_scores += normalized_list * weight
+
+    final_rewards_for_valid_tasks = combined_scores.tolist()
     all_rewards = [0.0] * len(completions)
     for i, reward in enumerate(final_rewards_for_valid_tasks):
         original_idx = original_indices[i]

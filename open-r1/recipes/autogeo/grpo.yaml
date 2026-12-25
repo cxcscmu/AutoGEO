@@ -16,6 +16,7 @@ vllm_gpu_memory_utilization: 0.0
 
 
 bf16: true
+beta: 0.02
 use_vllm: true 
 do_eval: false
 gradient_accumulation_steps: 4
